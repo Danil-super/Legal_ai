@@ -9,12 +9,12 @@ import httpx2
 import pytest
 from agent_orchestrator.intake_answer_interpretation import AnswerUnderstanding
 from legal_core.intake_answer_contracts import AnswerInterpretation
-from legal_core.intake_answer_lifecycle import complete_answer, read_answer_context
+from legal_core.intake_answer_lifecycle import complete_answer, fail_answer, read_answer_context
 from sqlalchemy import text
 from telegram_gateway import bot
 from telegram_gateway.case_wizard import LegalCoreClient
 from test_answer_http_postgres_flow import HeldDispatch, full_harness
-from test_case_api import actor_headers
+from test_case_api import actor_headers, seed_admin
 from test_intake_preparation_lifecycle import _run
 from test_report_free_workflow import isolated_database as isolated_database
 from test_report_free_workflow import preparation_workflow as preparation_workflow
@@ -23,16 +23,78 @@ pytestmark = pytest.mark.skipif(os.getenv("POSTGRES_INTEGRATION") != "1",
                                 reason="requires disposable PostgreSQL")
 
 
+@pytest.mark.parametrize("reply,checkpoint", [
+    ("Ортодонтическое лечение с использованием элайнеров", "SERVICES"),
+    ("Ортодонтическое лечение", "SERVICES"),
+    ("Ортодонтия", "SERVICES"),
+    ("Ортодонтия", "SITUATION"),
+])
+def test_resumed_lawyer_draft_saves_service_even_when_agent_cannot_return_a_proposal(
+    preparation_workflow, monkeypatch, reply, checkpoint,
+):
+    monkeypatch.setattr("telegram_gateway.intake_delivery.POLL_INTERVAL", 0.01)
+    core, actor, _, _, _ = preparation_workflow
+    actor += 1_000_000_000
+    seed_admin(actor, role="CLINIC_LAWYER")
+    runner = HeldDispatch()
+    core.app.state.intake_preparation_runner = runner
+    created = core.post("/v1/telegram-intake-drafts", headers=actor_headers(actor, uuid4()),
+                        json={"intakeSchemaVersion": "dental-case-intake.v2"})
+    assert created.status_code == 201, created.text
+    draft_id = UUID(created.json()["id"])
+    path = f"/v1/telegram-intake-drafts/{draft_id}"
+    initial = {
+        "intakeVersion": 2, "incomingKind": "COMPLAINT",
+        "incomingSourceStatus": "NOT_ATTACHED", "situationAreas": ["TREATMENT"],
+        "eventSummary": "Тестовое обращение об отказе от продолжения лечения.",
+    }
+    seed = core.put(path, headers=actor_headers(actor, uuid4()), json={
+        "expectedRevision": created.json()["revision"], "wizardState": checkpoint,
+        "draftData": initial,
+    })
+    assert seed.status_code == 200, seed.text
+
+    def bridge(request):
+        response = core.request(request.method, str(request.url), headers=dict(request.headers),
+                                content=request.content)
+        return httpx2.Response(response.status_code, content=response.content,
+                               headers={"Content-Type": "application/json"})
+
+    async def scenario():
+        async with (full_harness(simplified=True) as (app, _fake, sent, dispatch),
+                    httpx2.AsyncClient(base_url="http://core.test",
+                                       transport=httpx2.MockTransport(bridge)) as http):
+            app.bot_data[bot.LEGAL_CORE_CLIENT_KEY] = LegalCoreClient(http)
+            await dispatch(f"case:draft:{draft_id}", actor=actor)
+            assert "Какие услуги" in sent[-1]["text"]
+            await dispatch(f"text:{reply}", actor=actor)
+            # Before the fix the clear label was handed to the worker. Emulate an actual
+            # terminal failure in Core, not an Agent model returning a usable proposal.
+            if runner.claims:
+                _actor, claim = runner.claims[-1]
+                await asyncio.to_thread(_run, lambda sessions: fail_answer(
+                    sessions, telegram_user_id=actor, operation_id=claim.operation_id,
+                    lease_token=claim.lease_token, reason_code="MODEL_PROTOCOL_INVALID",
+                ))
+                async def delivered():
+                    while (actor, "answer_interpretation") in app.bot_data.get(
+                        "intake_delivery_tasks", {},
+                    ):
+                        await asyncio.sleep(0.01)
+                await asyncio.wait_for(delivered(), timeout=8)
+            final = core.get(path, headers=actor_headers(actor)).json()
+            assert final["wizardState"] == "EVENT_DATE", sent[-1]["text"]
+            assert final["draftData"] == initial | {"affectedServices": [reply]}
+            assert "Когда пациент обратился" in sent[-1]["text"]
+            assert not runner.claims
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("availability", ["unresolved", "unavailable"])
 @pytest.mark.parametrize("already_stuck", [False, True], ids=["new-answer", "old-unresolved"])
-@pytest.mark.parametrize("reply,services", [
-    ("Лечение кариеса; профессиональная гигиена", ["Лечение кариеса", "профессиональная гигиена"]),
-    ("Ортодонтическое лечение с использованием элайнеров",
-     ["Ортодонтическое лечение с использованием элайнеров"]),
-    ("Ортодонтическое лечение", ["Ортодонтическое лечение"]),
-])
 def test_service_list_advances_without_a_repeated_question_even_if_model_cannot_interpret_it(
-    preparation_workflow, monkeypatch, availability, already_stuck, reply, services,
+    preparation_workflow, monkeypatch, availability, already_stuck,
 ):
     monkeypatch.setattr("telegram_gateway.intake_delivery.POLL_INTERVAL", 0.01)
     core, actor, _clinic, _membership, engine = preparation_workflow
@@ -97,7 +159,7 @@ def test_service_list_advances_without_a_repeated_question_even_if_model_cannot_
                 ))
                 await asyncio.wait_for(delivered(), timeout=8)
                 assert saved()["wizardState"] == "SERVICES"
-            await dispatch(f"text:{reply}", actor=actor)
+            await dispatch("text:Лечение кариеса; профессиональная гигиена", actor=actor)
             assert len(runner.claims) == 1 + int(already_stuck)
             _claimed_actor, claim = runner.claims[-1]
             captured = await asyncio.to_thread(_run, lambda sessions: read_answer_context(
@@ -117,7 +179,9 @@ def test_service_list_advances_without_a_repeated_question_even_if_model_cannot_
 
             await asyncio.wait_for(delivered(), timeout=8)
             final = saved()
-            assert final["draftData"]["affectedServices"] == services
+            assert final["draftData"]["affectedServices"] == [
+                "Лечение кариеса", "профессиональная гигиена",
+            ]
             assert final["wizardState"] == "EVENT_DATE"
             assert "Когда пациент обратился" in sent[-1]["text"]
             assert "Какие услуги" not in sent[-1]["text"]

@@ -45,6 +45,9 @@ def test_invalid_service_lists_are_not_silently_accepted_or_truncated(source):
 @pytest.mark.parametrize("source", [
     "Пациент отказался от ортодонтического лечения",
     "Ортодонтическое лечение, но пациент передумал",
+    "Лечение кариеса платно",
+    "Осмотр 12 ноября",
+    "Лечение кариеса по ОМС",
     "https://example.invalid",
 ])
 def test_non_label_service_reply_still_requires_interpretation(source):

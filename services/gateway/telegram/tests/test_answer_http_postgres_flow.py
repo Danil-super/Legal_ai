@@ -187,7 +187,7 @@ def test_both_entries_confirm_every_later_free_answer_before_one_report_free_cas
                 "INCOMING": ("Пациент недоволен", "COMPLAINT"),
                 "SITUATION": ("Лечение и обслуживание", ["TREATMENT", "SERVICE"])
                 if entry == "guided-treatment" else ("Обслуживание", ["SERVICE"]),
-                "SERVICES": ("установка коронки", ["установка коронки"]),
+                "SERVICES": ("установка коронки платно", ["установка коронки"]),
                 "EVENT": (SOURCE, SOURCE),
                 "EVENT_DATE": ("Точную дату не знаю", UNKNOWN_DATE),
                 "CHRONOLOGY": ("Это первое обращение", "FIRST"),

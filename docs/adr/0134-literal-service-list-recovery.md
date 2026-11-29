@@ -39,3 +39,11 @@ short, unambiguous single labels (and explicit unknown answers) with the same
 shared source-bound path. Free narratives still go to interpretation; an active
 pending/ready operation or a stale draft revision is not replaced. The source and
 confirmation boundaries are unchanged.
+
+2026-11-29 extension: making a label deterministic in Agent did not protect the
+resumed form if the background operation itself failed before returning a usable
+proposal. The simplified Telegram form now validates a single direct service
+name, including «Ортодонтия», and uses the existing revision-checked form save.
+Explicit lists and richer replies retain their existing interpretation path and
+live-operation guards. Terminal interpretation failure on the service question
+now explains how to retry. Neither branch bypasses final factual confirmation.
