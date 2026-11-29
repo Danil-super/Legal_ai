@@ -110,6 +110,38 @@ def fail_amount_operation(core, operation):
     }
 
 
+def test_failed_service_interpretation_explains_retry_after_opening_saved_draft():
+    async def scenario():
+        async with simplified_harness() as (app, core, sent, dispatch):
+            core.draft.update(wizardState="SERVICES", draftData={
+                "intakeVersion": 2, "incomingKind": "COMPLAINT",
+                "incomingSourceStatus": "NOT_ATTACHED", "situationAreas": ["TREATMENT"],
+                "eventSummary": "Синтетическое обращение о лечении.",
+            })
+            await dispatch(f"case:draft:{DRAFT}")
+            assert "Какие услуги затронуты" in sent[-1]["text"]
+            # A narrative still requires interpretation, unlike a direct service name.
+            await dispatch("text:Пациент уточнил, что вопрос относится к ортодонтии.")
+            operation = core.starts[-1]
+            before, snapshot = len(sent), deepcopy(core.draft)
+            fail_amount_operation(core, operation)  # Same terminal wire shape for any question.
+
+            await delivery_finished(app)
+
+            text = "\n".join(message.get("text", "") for message in sent[before:]).casefold()
+            assert "какие услуги затронуты" in text
+            assert "не удалось подтвердить ответ" in text and "название услуги" in text, text
+            assert core.draft == snapshot and len(core.starts) == 1
+            assert not core.stages and not core.accepts and not core.jobs
+
+            await dispatch("text:Ортодонтия")
+            assert core.draft["draftData"]["affectedServices"] == ["Ортодонтия"]
+            assert core.draft["wizardState"] == "EVENT_DATE"
+            assert core.starts == [operation]
+
+    asyncio.run(scenario())
+
+
 def test_failed_amount_wait_is_retired_but_unsaved_answer_is_kept_after_reopening_question():
     async def scenario():
         async with cleanup_harness() as (app, core, _sent, dispatch, visible, deleted,

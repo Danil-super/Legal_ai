@@ -6,7 +6,7 @@ from typing import Any
 from uuid import UUID
 
 from legal_core.intake_answer_contracts import derive_answer_question
-from legal_core.intake_answer_values import literal_service_labels
+from legal_core.intake_answer_values import literal_service_labels, validate_answer_value
 from legal_core.intake_answer_wire import AnswerStatusResponse
 from legal_core.pseudonymization import pseudonymize_text
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -40,6 +40,10 @@ from telegram_gateway.understanding_client import validated_draft
 
 _SELECTED = "answer_interpretation"
 _MANUAL = "answer_manual_once"
+SERVICE_RETRY = (
+    "Не удалось подтвердить ответ. Отправьте только название услуги ещё раз. "
+    "Если название неизвестно, напишите «неизвестно»."
+)
 _STATES = frozenset({"INCOMING", "SITUATION", "SERVICES", "EVENT", "EVENT_DATE", "CHRONOLOGY",
                      "CLINIC_ACTIONS", "HEALTH", "SAFETY", "ANALYSIS_CLARIFICATION"})
 Handler = Callable[[Update, ContextTypes.DEFAULT_TYPE], Coroutine[Any, Any, int]]
@@ -170,6 +174,8 @@ async def _show(update: Update, context: ContextTypes.DEFAULT_TYPE, status: Answ
     data[_SELECTED] = {"draftId": str(draft_id), "operationId": str(status.operation_id)}
     if status.state == "MANUAL_CONTINUATION":
         data.pop(_SELECTED, None)
+        if draft["wizardState"] == "SERVICES":
+            await bot._reply(update, SERVICE_RETRY)
         return await _open(update, context, draft)
     if (context.bot_data.get(ENABLED) is True and status.interpretation is not None
             and status.interpretation.has_provisional_facts):
@@ -323,9 +329,9 @@ async def route_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if not isinstance(wizard, dict):
             raise ValueError("current question missing")
         local_state = wizard[bot.DRAFT_STATE_KEY]
+        service_labels = literal_service_labels(text) if local_state == "SERVICES" else None
         formatted_services = (
-            local_state == remote["wizardState"] == "SERVICES"
-            and literal_service_labels(text) is not None
+            remote["wizardState"] == "SERVICES" and service_labels is not None
             and remote["revision"] == wizard.get(bot.DRAFT_REVISION_KEY)
         )
         if formatted_services:
@@ -372,8 +378,24 @@ async def route_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 raise ApplicationHandlerStop
             return  # ordinary button/date/text parser; no model source or automatic UNKNOWN
         data.pop(_MANUAL, None)
-        if derive_answer_question(remote["draftData"], remote["wizardState"]) is None:
+        question = derive_answer_question(remote["draftData"], remote["wizardState"])
+        if question is None:
             raise ValueError("no current factual question")
+        if context.bot_data.get(ENABLED) is True and service_labels is not None and ";" not in text:
+            if wizard.get(bot.DRAFT_ID_KEY) != str(draft_id):
+                raise ValueError("service question belongs to another draft")
+            try:
+                validate_answer_value(question, service_labels, text, remote["draftData"])
+            except ValueError:
+                await bot._reply_draft_controls(
+                    update, wizard, "Укажите только название услуги без ссылок "
+                    "и персональных данных.", reply_markup=bot._v2_keyboard([]),
+                )
+                raise ApplicationHandlerStop from None
+            stop(update, context, _SELECTED)
+            data.pop(_SELECTED, None)
+            # The ordinary conversation saves the exact label with the draft revision.
+            return
         status = await client.start(draft_id, remote["revision"], text)
         remember_answer(update, context, status.operation_id, remote, wizard)
         await _show(update, context, status, remote)
