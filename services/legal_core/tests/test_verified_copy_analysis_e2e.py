@@ -1,7 +1,7 @@
 """Human approval -> real HTTP services -> durable worker -> immutable report.
 
-Only the two external model HTTP responses are synthetic. Core, orchestrator, their clients,
-SQL approval/retrieval guards, queue/lease, verifier, report rendering and persistence are real.
+External model responses and the Telegram transport are synthetic. Core, orchestrator,
+the gateway, SQL approval/retrieval guards, queue/lease, verifier and PDF rendering are real.
 The guided v2 path currently records its exact fail-closed risk-policy blocker.
 """
 
@@ -10,10 +10,13 @@ import hashlib
 import json
 import os
 import subprocess
+from contextlib import AsyncExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
+import httpx2
 import pytest
 from alembic import command
 from alembic.config import Config
@@ -32,6 +35,13 @@ from legal_core.main import create_app
 from legal_core.factual_safety_intake import SCREENING_FIELDS, SCREENING_VERSION
 from legal_core.risk_policy_approval import RiskPolicyApproval, approve_risk_policy
 from legal_core.runtime_db_role import provision_runtime_role
+from telegram_gateway import bot as gateway_bot
+from telegram_gateway.analysis_jobs_runtime import (
+    JOBS_CLIENT_KEY,
+    AnalysisJobsClient,
+    notify_completed_analyses,
+)
+from telegram_gateway.case_wizard import LegalCoreClient as TelegramCoreClient
 from telegram_gateway.case_wizard import facts_from_v2_data
 from test_case_api import actor_headers, complete_fact_batch, seed_admin
 from test_legal_editor_workspace_api import _seed_user, _write_manifest
@@ -88,6 +98,7 @@ def isolated_database(monkeypatch):
         "guided-v2-factual-low",
         "guided-v2-factual-medium",
         "guided-v2-factual-lawyer",
+        "guided-v2-factual-resumed-lawyer",
         "guided-v2-factual-clinic-doc",
         "guided-v2-factual-case-file",
         "guided-v2-factual-clinic-doc-case-file",
@@ -99,6 +110,8 @@ def test_approved_copy_analysis_distinguishes_legacy_report_from_guided_v2_block
     with_clinic_documents = "clinic-doc" in intake_mode
     with_case_materials = "case-file" in intake_mode
     with_lawyer = intake_mode.endswith("lawyer")
+    resumed = intake_mode.endswith("resumed-lawyer")
+    with_money = intake_mode.endswith("medium") or resumed
     pre_report_mode = with_clinic_documents or with_case_materials or with_lawyer
     if with_case_materials:
         monkeypatch.setenv("CASE_MATERIAL_CONTEXT_ENABLED", "1")
@@ -266,10 +279,13 @@ def test_approved_copy_analysis_distinguishes_legacy_report_from_guided_v2_block
                     ),
                 ),
             )
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=orchestrator), base_url="http://orchestrator"
-            ) as worker_http:
+            async with (
+                httpx.AsyncClient(transport=httpx.ASGITransport(app=orchestrator),
+                                  base_url="http://orchestrator") as worker_http,
+                AsyncExitStack() as stack,
+            ):
                 worker_settings = WorkerSettings("http://orchestrator", INTERNAL_KEY)
+                queued_by_gateway = []
                 if intake_mode.startswith("guided-v2"):
                     guided_data = {
                         "intakeVersion": 2,
@@ -290,7 +306,7 @@ def test_approved_copy_analysis_distinguishes_legacy_report_from_guided_v2_block
                             **dict.fromkeys(SCREENING_FIELDS, "NO"),
                             "amount": "NOT_REQUESTED",
                         }
-                        if intake_mode.endswith("medium"):
+                        if with_money:
                             screening.update(
                                 moneyRequested="YES",
                                 amount={
@@ -330,16 +346,72 @@ def test_approved_copy_analysis_distinguishes_legacy_report_from_guided_v2_block
                         assert uploaded.json()["material"]["analysisUseAllowed"] is True
                         material_id = uploaded.json()["material"]["id"]
                         guided_data["caseMaterialsStatus"] = "ATTACHED"
-                    workflow = await core_http.post(
-                        f"/v1/telegram-case-workflows/{workflow_id}/submissions",
-                        headers=actor_headers(owner_id),
-                        json={
-                            **({"receiptVersion": 2} if pre_report_mode else {}),
-                            "intakeSchemaVersion": "dental-case-intake.v2",
-                            "locale": "ru-RU",
-                            "facts": facts_from_v2_data(guided_data),
-                        },
-                    )
+                    if resumed:
+                        from test_answer_http_postgres_flow import full_harness
+
+                        submissions = []
+
+                        async def bridge(request):
+                            actual = await core_http.request(request.method, str(request.url),
+                                headers=dict(request.headers), content=request.content)
+                            if request.url.path.endswith("/submissions"):
+                                submissions.append(actual)
+                            elif (request.method == "POST"
+                                  and request.url.path.endswith("/analysis-jobs")):
+                                assert actual.status_code == 202, actual.text
+                                queued_by_gateway.append(actual.json()["jobId"])
+                            return httpx2.Response(actual.status_code, content=actual.content,
+                                                   headers=dict(actual.headers))
+
+                        telegram, _, sent, dispatch = await stack.enter_async_context(
+                            full_harness(simplified=True),
+                        )
+                        gateway_http = await stack.enter_async_context(httpx2.AsyncClient(
+                            base_url="http://core", transport=httpx2.MockTransport(bridge),
+                        ))
+                        telegram.bot_data[gateway_bot.LEGAL_CORE_CLIENT_KEY] = TelegramCoreClient(
+                            gateway_http,
+                        )
+                        telegram.bot_data[JOBS_CLIENT_KEY] = AnalysisJobsClient(
+                            gateway_http, INTERNAL_KEY,
+                        )
+                        draft = await core_http.post("/v1/telegram-intake-drafts",
+                            headers=actor_headers(owner_id, uuid4()),
+                            json={"intakeSchemaVersion": "dental-case-intake.v2"})
+                        assert draft.status_code == 201, draft.text
+                        saved = draft.json()
+                        workflow_id = saved["id"]
+                        pending = {key: value for key, value in guided_data.items()
+                                   if key != "eventDate"}
+                        pending["safetyScreening"] = {
+                            key: value for key, value in guided_data["safetyScreening"].items()
+                            if key != "amount"
+                        }
+                        checkpoint = await core_http.put(
+                            f"/v1/telegram-intake-drafts/{workflow_id}",
+                            headers=actor_headers(owner_id, uuid4()), json={
+                                "expectedRevision": saved["revision"], "wizardState": "EVENT_DATE",
+                                "draftData": pending,
+                            },
+                        )
+                        assert checkpoint.status_code == 200, checkpoint.text
+                        await dispatch(f"case:draft:{workflow_id}", actor=owner_id)
+                        await dispatch("text:12.09.2026", actor=owner_id)
+                        await dispatch("text:49999,99", actor=owner_id)
+                        await dispatch("case:v2:summary:confirm", actor=owner_id)
+                        assert len(submissions) == 1 and len(queued_by_gateway) == 1, sent[-4:]
+                        workflow = submissions[0]
+                    else:
+                        workflow = await core_http.post(
+                            f"/v1/telegram-case-workflows/{workflow_id}/submissions",
+                            headers=actor_headers(owner_id),
+                            json={
+                                **({"receiptVersion": 2} if pre_report_mode else {}),
+                                "intakeSchemaVersion": "dental-case-intake.v2",
+                                "locale": "ru-RU",
+                                "facts": facts_from_v2_data(guided_data),
+                            },
+                        )
                     assert workflow.status_code == 201, workflow.text
                     case_id = workflow.json()["case"]["id"]
                     assert workflow.json()["case"]["status"] == "ANALYSIS_BLOCKED"
@@ -511,7 +583,7 @@ def test_approved_copy_analysis_distinguishes_legacy_report_from_guided_v2_block
                     )
                     assert outside.status_code == 200 and outside.json()["items"] == []
 
-                job_id = await enqueue()
+                job_id = queued_by_gateway[0] if resumed else await enqueue()
                 assert job_id != blocked_job
                 assert await worker_once(sessions, worker_http, worker_settings)
                 completed = await core_http.get(
@@ -535,7 +607,7 @@ def test_approved_copy_analysis_distinguishes_legacy_report_from_guided_v2_block
                     assert canonical["legalBasis"]["status"] == "NOT_AVAILABLE"
                     assert canonical["recommendations"]["status"] == "NOT_AVAILABLE"
                 else:
-                    expected_level = "MEDIUM" if intake_mode.endswith("medium") else "LOW"
+                    expected_level = "MEDIUM" if with_money else "LOW"
                     assert result["analysisAllowed"] is True
                     assert canonical["risk"]["level"] == expected_level
                     if not pre_report_mode:
@@ -591,10 +663,24 @@ def test_approved_copy_analysis_distinguishes_legacy_report_from_guided_v2_block
                 )
                 assert discovery.status_code == 200, discovery.text
                 assert any(item["jobId"] == job_id for item in discovery.json()["items"])
-                acknowledged = await core_http.post(
-                    f"/v1/analysis-jobs/{job_id}/notification-ack", headers=actor_headers(owner_id)
-                )
-                assert acknowledged.status_code == 204
+                if resumed:
+                    await notify_completed_analyses(SimpleNamespace(
+                        bot_data=telegram.bot_data, bot=telegram.bot,
+                    ))
+                    delivered = sent[-1]
+                    assert delivered["chat_id"] == owner_id
+                    assert delivered["media"].media.input_file_content == pdf.content
+                    after = await core_http.get(
+                        "/v1/internal/analysis-job-notifications",
+                        headers={"X-Agent-Internal-Key": INTERNAL_KEY},
+                    )
+                    assert after.status_code == 200 and after.json()["items"] == []
+                else:
+                    acknowledged = await core_http.post(
+                        f"/v1/analysis-jobs/{job_id}/notification-ack",
+                        headers=actor_headers(owner_id),
+                    )
+                    assert acknowledged.status_code == 204
 
                 async with sessions() as session:
                     await session.execute(
@@ -629,7 +715,7 @@ def test_approved_copy_analysis_distinguishes_legacy_report_from_guided_v2_block
                     else:
                         assert risk == (
                             ("MEDIUM", ["PATIENT_DEMAND_REQUIRES_REVIEW"])
-                            if intake_mode.endswith("medium")
+                            if with_money
                             else ("LOW", ["NO_ESCALATION_TRIGGER"])
                         )
                     assert (

@@ -52,7 +52,7 @@ async def recover_current(update: Update, context: ContextTypes.DEFAULT_TYPE, *,
         return ConversationHandler.END
     question = derive_answer_question(draft["draftData"], draft["wizardState"])
     if (action == "refresh" and selected == expected and question is not None
-            and (notice := RETRY_NOTICE.get(question.wizard_state))):
+            and (notice := RETRY_NOTICE.get(question.screening_field or question.wizard_state))):
         await bot._reply(update, notice)
     if action == "manual" or (question is not None and question.screening_field == "amount"):
         data[_MANUAL] = {"draftId": str(draft_id), "revision": draft["revision"]}

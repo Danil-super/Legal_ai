@@ -207,6 +207,8 @@ def test_both_entries_confirm_every_later_free_answer_before_one_report_free_cas
                     await send("case:v2:material:skip")
                     continue
                 if state == "EVENT_DATE" and literal_date:
+                    await send("/menu")
+                    await send(f"case:draft:{draft_id}")
                     claims = len(runner.claims)
                     await send("text:19.11.2026")
                     persisted = saved(draft_id)
@@ -218,6 +220,16 @@ def test_both_entries_confirm_every_later_free_answer_before_one_report_free_cas
                     if field == "amount":
                         source, value = "Просит 1200,50 рублей", {
                             "amountKopecks": 120050, "currency": "RUB"}
+                        if simplified:
+                            await send("/menu")
+                            await send(f"case:draft:{draft_id}")
+                            claims = len(runner.claims)
+                            await send("text:1200,50")
+                            persisted = saved(draft_id)
+                            assert persisted["draftData"]["safetyScreening"]["amount"] == value
+                            assert persisted["wizardState"] != state
+                            assert len(runner.claims) == claims
+                            continue
                     else:
                         value = "UNKNOWN" if field == "representativeContact" else (
                             "YES" if field == "moneyRequested" and entry == "guided-treatment"
