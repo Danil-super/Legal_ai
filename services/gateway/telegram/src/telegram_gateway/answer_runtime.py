@@ -1,7 +1,9 @@
 # ruff: noqa: RUF001
 """App-local subsequent-answer controls; no model waits or background user-data mutation."""
 
+import re
 from collections.abc import Callable, Coroutine
+from contextlib import suppress
 from typing import Any
 from uuid import UUID
 
@@ -22,7 +24,7 @@ from telegram_gateway import bot
 from telegram_gateway.answer_client import AnswerClient
 from telegram_gateway.answer_intent import bound_callback, parse_bound_callback
 from telegram_gateway.answer_review import review_blocks
-from telegram_gateway.case_wizard import LegalCoreApiError
+from telegram_gateway.case_wizard import LegalCoreApiError, parse_date_answer
 from telegram_gateway.dialogue_staging import ENABLED, stage
 from telegram_gateway.escalation_workspace import _chunks
 from telegram_gateway.factual_safety_intake import SERVICE_SCOPE_KEY
@@ -40,10 +42,12 @@ from telegram_gateway.understanding_client import validated_draft
 
 _SELECTED = "answer_interpretation"
 _MANUAL = "answer_manual_once"
-SERVICE_RETRY = (
-    "Не удалось подтвердить ответ. Отправьте только название услуги ещё раз. "
-    "Если название неизвестно, напишите «неизвестно»."
-)
+RETRY_NOTICE = {
+    "SERVICES": "Не удалось подтвердить ответ. Отправьте только название услуги ещё раз. "
+    "Если название неизвестно, напишите «неизвестно».",
+    "EVENT_DATE": "Не удалось подтвердить ответ. Введите дату в формате ДД.ММ.ГГГГ "
+    "или напишите «не знаю».",
+}
 _STATES = frozenset({"INCOMING", "SITUATION", "SERVICES", "EVENT", "EVENT_DATE", "CHRONOLOGY",
                      "CLINIC_ACTIONS", "HEALTH", "SAFETY", "ANALYSIS_CLARIFICATION"})
 Handler = Callable[[Update, ContextTypes.DEFAULT_TYPE], Coroutine[Any, Any, int]]
@@ -174,8 +178,8 @@ async def _show(update: Update, context: ContextTypes.DEFAULT_TYPE, status: Answ
     data[_SELECTED] = {"draftId": str(draft_id), "operationId": str(status.operation_id)}
     if status.state == "MANUAL_CONTINUATION":
         data.pop(_SELECTED, None)
-        if draft["wizardState"] == "SERVICES":
-            await bot._reply(update, SERVICE_RETRY)
+        if notice := RETRY_NOTICE.get(draft["wizardState"]):
+            await bot._reply(update, notice)
         return await _open(update, context, draft)
     if (context.bot_data.get(ENABLED) is True and status.interpretation is not None
             and status.interpretation.has_provisional_facts):
@@ -329,6 +333,18 @@ async def route_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if not isinstance(wizard, dict):
             raise ValueError("current question missing")
         local_state = wizard[bot.DRAFT_STATE_KEY]
+        literal_date = False
+        valid_date = False
+        if local_state == "EVENT_DATE" and context.bot_data.get(ENABLED) is True:
+            literal_date = bool(re.fullmatch(
+                r"[0-9]{2}\.[0-9]{2}\.[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}", text.strip(),
+            )) or parse_date_answer(text) == {"date": None, "precision": "UNKNOWN"}
+            if literal_date:
+                with suppress(ValueError):
+                    parse_answer("eventDate", text)
+                    valid_date = (remote["wizardState"] == local_state
+                                  and remote["revision"] == wizard.get(bot.DRAFT_REVISION_KEY)
+                                  and wizard.get(bot.DRAFT_ID_KEY) == str(draft_id))
         service_labels = literal_service_labels(text) if local_state == "SERVICES" else None
         formatted_services = (
             remote["wizardState"] == "SERVICES" and service_labels is not None
@@ -344,7 +360,8 @@ async def route_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 await bot._reply_draft_controls(update, wizard, str(exc),
                                                 reply_markup=bot._v2_keyboard([]))
                 raise ApplicationHandlerStop from None
-        if (formatted_services and status is not None and status.state == "UNRESOLVED"
+        if ((formatted_services or valid_date) and status is not None
+                and status.state == "UNRESOLVED"
                 and status.interpretation is not None
                 and not status.interpretation.has_provisional_facts):
             await client.proposal_draft(status, remote)
@@ -381,6 +398,12 @@ async def route_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         question = derive_answer_question(remote["draftData"], remote["wizardState"])
         if question is None:
             raise ValueError("no current factual question")
+        if literal_date:
+            if wizard.get(bot.DRAFT_ID_KEY) != str(draft_id):
+                raise ValueError("date question belongs to another draft")
+            stop(update, context, _SELECTED)
+            data.pop(_SELECTED, None)
+            return  # ordinary conversation validates and saves the date with the draft revision
         if context.bot_data.get(ENABLED) is True and service_labels is not None and ";" not in text:
             if wizard.get(bot.DRAFT_ID_KEY) != str(draft_id):
                 raise ValueError("service question belongs to another draft")

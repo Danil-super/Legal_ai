@@ -142,6 +142,43 @@ def test_failed_service_interpretation_explains_retry_after_opening_saved_draft(
     asyncio.run(scenario())
 
 
+def test_failed_date_interpretation_explains_retry_after_opening_saved_draft():
+    async def scenario():
+        async with simplified_harness() as (app, core, sent, dispatch):
+            core.draft.update(wizardState="EVENT_DATE", draftData={
+                "intakeVersion": 2, "incomingKind": "COMPLAINT",
+                "incomingSourceStatus": "NOT_ATTACHED", "situationAreas": ["TREATMENT"],
+                "eventSummary": "Синтетическое обращение о лечении.",
+                "affectedServices": ["Ортодонтия"],
+            })
+            await dispatch(f"case:draft:{DRAFT}")
+            assert "Когда пациент обратился" in sent[-1]["text"]
+            await dispatch("text:Пациент обратился где-то в конце недели.")
+            operation = core.starts[-1]
+            await dispatch("text:19.11.2026")
+            assert "Предыдущий ответ ещё ожидает проверки" in "\n".join(
+                message.get("text", "") for message in sent
+            )
+            before, snapshot = len(sent), deepcopy(core.draft)
+            fail_amount_operation(core, operation)
+
+            await delivery_finished(app)
+
+            assert core.draft == snapshot and core.starts == [operation]
+            assert not core.stages and not core.accepts and not core.jobs
+            text = "\n".join(message.get("text", "") for message in sent[before:]).casefold()
+            assert "не удалось подтвердить ответ" in text, text
+            assert "дд.мм.гггг" in text and "не знаю" in text, text
+            await dispatch("text:19.11.2026")
+            assert core.draft["draftData"]["eventDate"] == {
+                "date": "2026-11-19", "precision": "EXACT",
+            }
+            assert core.draft["wizardState"] != "EVENT_DATE"
+            assert core.starts == [operation]
+
+    asyncio.run(scenario())
+
+
 def test_failed_amount_wait_is_retired_but_unsaved_answer_is_kept_after_reopening_question():
     async def scenario():
         async with cleanup_harness() as (app, core, _sent, dispatch, visible, deleted,

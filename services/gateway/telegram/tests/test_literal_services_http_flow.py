@@ -23,14 +23,16 @@ pytestmark = pytest.mark.skipif(os.getenv("POSTGRES_INTEGRATION") != "1",
                                 reason="requires disposable PostgreSQL")
 
 
-@pytest.mark.parametrize("reply,checkpoint", [
-    ("Ортодонтическое лечение с использованием элайнеров", "SERVICES"),
-    ("Ортодонтическое лечение", "SERVICES"),
-    ("Ортодонтия", "SERVICES"),
-    ("Ортодонтия", "SITUATION"),
+@pytest.mark.parametrize("reply,checkpoint,date_reply,expected_date,previous_attempt", [
+    ("Ортодонтическое лечение с использованием элайнеров", "SERVICES",
+     "19.11.2026", "2026-11-19", True),
+    ("Ортодонтическое лечение", "SERVICES", "18.10.2026", "2026-10-18", False),
+    ("Ортодонтия", "SERVICES", "2026-11-19", "2026-11-19", False),
+    ("Ортодонтия", "SITUATION", "не знаю", None, False),
 ])
-def test_resumed_lawyer_draft_saves_service_even_when_agent_cannot_return_a_proposal(
-    preparation_workflow, monkeypatch, reply, checkpoint,
+def test_resumed_lawyer_draft_saves_literal_service_and_date_without_agent(
+    preparation_workflow, monkeypatch, reply, checkpoint, date_reply, expected_date,
+    previous_attempt,
 ):
     monkeypatch.setattr("telegram_gateway.intake_delivery.POLL_INTERVAL", 0.01)
     core, actor, _, _, _ = preparation_workflow
@@ -65,6 +67,13 @@ def test_resumed_lawyer_draft_saves_service_even_when_agent_cannot_return_a_prop
                     httpx2.AsyncClient(base_url="http://core.test",
                                        transport=httpx2.MockTransport(bridge)) as http):
             app.bot_data[bot.LEGAL_CORE_CLIENT_KEY] = LegalCoreClient(http)
+
+            async def delivered():
+                while (actor, "answer_interpretation") in app.bot_data.get(
+                    "intake_delivery_tasks", {},
+                ):
+                    await asyncio.sleep(0.01)
+
             await dispatch(f"case:draft:{draft_id}", actor=actor)
             assert "Какие услуги" in sent[-1]["text"]
             await dispatch(f"text:{reply}", actor=actor)
@@ -76,17 +85,39 @@ def test_resumed_lawyer_draft_saves_service_even_when_agent_cannot_return_a_prop
                     sessions, telegram_user_id=actor, operation_id=claim.operation_id,
                     lease_token=claim.lease_token, reason_code="MODEL_PROTOCOL_INVALID",
                 ))
-                async def delivered():
-                    while (actor, "answer_interpretation") in app.bot_data.get(
-                        "intake_delivery_tasks", {},
-                    ):
-                        await asyncio.sleep(0.01)
                 await asyncio.wait_for(delivered(), timeout=8)
             final = core.get(path, headers=actor_headers(actor)).json()
             assert final["wizardState"] == "EVENT_DATE", sent[-1]["text"]
             assert final["draftData"] == initial | {"affectedServices": [reply]}
             assert "Когда пациент обратился" in sent[-1]["text"]
             assert not runner.claims
+            await dispatch("/menu", actor=actor)
+            await dispatch(f"case:draft:{draft_id}", actor=actor)
+            assert "Когда пациент обратился" in sent[-1]["text"]
+            await dispatch("text:31.11.2026", actor=actor)
+            assert not runner.claims
+            assert core.get(path, headers=actor_headers(actor)).json() == final
+            assert "ДД.ММ.ГГГГ" in sent[-1]["text"]
+            if previous_attempt:
+                await dispatch("text:Пациент обратился в конце недели.", actor=actor)
+                _actor, claim = runner.claims[-1]
+                await asyncio.to_thread(_run, lambda sessions: complete_answer(
+                    sessions, telegram_user_id=actor, operation_id=claim.operation_id,
+                    lease_token=claim.lease_token,
+                    interpretation=AnswerInterpretation(status="UNRESOLVED", value=None,
+                        sourceSpans=[], reasonCode="AMBIGUOUS"),
+                ))
+                await asyncio.wait_for(delivered(), timeout=8)
+                assert core.get(path, headers=actor_headers(actor)).json() == final
+            await dispatch(f"text:{date_reply}", actor=actor)
+            with_date = core.get(path, headers=actor_headers(actor)).json()
+            assert with_date["draftData"] == final["draftData"] | {"eventDate": {
+                "date": expected_date,
+                "precision": "EXACT" if expected_date is not None else "UNKNOWN",
+            }}
+            assert with_date["wizardState"] != "EVENT_DATE"
+            assert "Когда пациент обратился" not in sent[-1]["text"]
+            assert len(runner.claims) == int(previous_attempt)
 
     asyncio.run(scenario())
 

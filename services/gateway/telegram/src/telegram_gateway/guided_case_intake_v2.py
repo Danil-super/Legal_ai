@@ -412,7 +412,8 @@ def parse_answer(field: str, raw: str) -> object:
                 value = date(int(year), int(month), int(day)).isoformat()
         parsed = parse_date_answer(value)
         if parsed is None:
-            raise ValueError("Укажите дату ГГГГ-ММ-ДД, ДД.ММ.ГГГГ или «неизвестно».")
+            raise ValueError("Укажите существующую дату не позднее сегодняшней "
+                             "(ДД.ММ.ГГГГ или ГГГГ-ММ-ДД). Если не знаете, напишите «не знаю».")
         return parsed
     raise ValueError("Неизвестное поле.")
 
