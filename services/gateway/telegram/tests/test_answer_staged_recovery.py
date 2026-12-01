@@ -43,11 +43,38 @@ async def enter_amount(app, core, dispatch):
     core.draft.update(wizardState="SAFETY", draftData=amount_draft())
     await dispatch(f"case:draft:{DRAFT}")
     assert app.user_data[ACTOR][bot.WIZARD_DATA_KEY][bot.DRAFT_STATE_KEY] == "SAFETY"
-    await dispatch("text:10000")
+    await dispatch("text:Пациент просит 10000 рублей")
     operation = core.starts[-1]
-    assert core.operations[operation]["answer"] == "10000"
+    assert core.operations[operation]["answer"] == "Пациент просит 10000 рублей"
     assert "amount" not in core.draft["draftData"]["safetyScreening"]
     return operation
+
+
+@pytest.mark.parametrize("reply,kopecks", [
+    ("10000", 1_000_000), ("10 000", 1_000_000), ("1200,50", 120050),
+    ("1200.50", 120050), ("0", None), ("1200,503", None),
+])
+def test_restored_amount_question_handles_literal_reply_without_background_work(reply, kopecks):
+    async def scenario():
+        async with simplified_harness() as (_app, core, sent, dispatch):
+            core.draft.update(wizardState="SAFETY", draftData=amount_draft())
+            await dispatch(f"case:draft:{DRAFT}")
+            assert "Какую сумму просит пациент" in sent[-1]["text"]
+            original = deepcopy(core.draft)
+
+            await dispatch(f"text:{reply}")
+
+            assert not core.starts
+            if kopecks is None:
+                assert core.draft == original
+                assert "Укажите положительную сумму в рублях" in sent[-1]["text"]
+            else:
+                assert core.draft["draftData"]["safetyScreening"]["amount"] == {
+                    "amountKopecks": kopecks, "currency": "RUB",
+                }
+                assert core.draft["wizardState"] in {"ANALYSIS_CLARIFICATION", "SUMMARY"}
+
+    asyncio.run(scenario())
 
 
 def lose_stage_receipts(core, *, commit):
@@ -137,6 +164,43 @@ def test_failed_service_interpretation_explains_retry_after_opening_saved_draft(
             await dispatch("text:Ортодонтия")
             assert core.draft["draftData"]["affectedServices"] == ["Ортодонтия"]
             assert core.draft["wizardState"] == "EVENT_DATE"
+            assert core.starts == [operation]
+
+    asyncio.run(scenario())
+
+
+def test_failed_date_interpretation_explains_retry_after_opening_saved_draft():
+    async def scenario():
+        async with simplified_harness() as (app, core, sent, dispatch):
+            core.draft.update(wizardState="EVENT_DATE", draftData={
+                "intakeVersion": 2, "incomingKind": "COMPLAINT",
+                "incomingSourceStatus": "NOT_ATTACHED", "situationAreas": ["TREATMENT"],
+                "eventSummary": "Синтетическое обращение о лечении.",
+                "affectedServices": ["Ортодонтия"],
+            })
+            await dispatch(f"case:draft:{DRAFT}")
+            assert "Когда пациент обратился" in sent[-1]["text"]
+            await dispatch("text:Пациент обратился где-то в конце недели.")
+            operation = core.starts[-1]
+            await dispatch("text:19.11.2026")
+            assert "Предыдущий ответ ещё ожидает проверки" in "\n".join(
+                message.get("text", "") for message in sent
+            )
+            before, snapshot = len(sent), deepcopy(core.draft)
+            fail_amount_operation(core, operation)
+
+            await delivery_finished(app)
+
+            assert core.draft == snapshot and core.starts == [operation]
+            assert not core.stages and not core.accepts and not core.jobs
+            text = "\n".join(message.get("text", "") for message in sent[before:]).casefold()
+            assert "не удалось подтвердить ответ" in text, text
+            assert "дд.мм.гггг" in text and "не знаю" in text, text
+            await dispatch("text:19.11.2026")
+            assert core.draft["draftData"]["eventDate"] == {
+                "date": "2026-11-19", "precision": "EXACT",
+            }
+            assert core.draft["wizardState"] != "EVENT_DATE"
             assert core.starts == [operation]
 
     asyncio.run(scenario())

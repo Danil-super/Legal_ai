@@ -183,6 +183,9 @@ def test_both_entries_confirm_every_later_free_answer_before_one_report_free_cas
                 interpreted_states.append(expected_state)
                 assert counts() == (0, 0, 0, 0)
 
+            literal_date = simplified and entry == "guided-treatment"
+            event_date = ({"date": "2026-11-19", "precision": "EXACT"}
+                          if literal_date else UNKNOWN_DATE)
             base_answers = {
                 "INCOMING": ("Пациент недоволен", "COMPLAINT"),
                 "SITUATION": ("Лечение и обслуживание", ["TREATMENT", "SERVICE"])
@@ -203,11 +206,30 @@ def test_both_entries_confirm_every_later_free_answer_before_one_report_free_cas
                 if state == "MATERIALS":
                     await send("case:v2:material:skip")
                     continue
+                if state == "EVENT_DATE" and literal_date:
+                    await send("/menu")
+                    await send(f"case:draft:{draft_id}")
+                    claims = len(runner.claims)
+                    await send("text:19.11.2026")
+                    persisted = saved(draft_id)
+                    assert persisted["draftData"]["eventDate"] == event_date
+                    assert persisted["wizardState"] != state and len(runner.claims) == claims
+                    continue
                 if state == "SAFETY":
                     field, _prompt = screening_question(data)
                     if field == "amount":
                         source, value = "Просит 1200,50 рублей", {
                             "amountKopecks": 120050, "currency": "RUB"}
+                        if simplified:
+                            await send("/menu")
+                            await send(f"case:draft:{draft_id}")
+                            claims = len(runner.claims)
+                            await send("text:1200,50")
+                            persisted = saved(draft_id)
+                            assert persisted["draftData"]["safetyScreening"]["amount"] == value
+                            assert persisted["wizardState"] != state
+                            assert len(runner.claims) == claims
+                            continue
                     else:
                         value = "UNKNOWN" if field == "representativeContact" else (
                             "YES" if field == "moneyRequested" and entry == "guided-treatment"
@@ -247,9 +269,9 @@ def test_both_entries_confirm_every_later_free_answer_before_one_report_free_cas
                 pytest.fail("interpreted intake did not reach factual summary")
             data = app.user_data[actor][bot.WIZARD_DATA_KEY]
             assert data[bot.DRAFT_STATE_KEY] == "SUMMARY"
-            assert data["eventDate"] == UNKNOWN_DATE
+            assert data["eventDate"] == event_date
             assert data["safetyScreening"]["representativeContact"] == "UNKNOWN"
-            assert interpreted_states.count("EVENT_DATE") == 1
+            assert interpreted_states.count("EVENT_DATE") == (0 if literal_date else 1)
             if entry == "guided-treatment":
                 assert interpreted_states.count("ANALYSIS_CLARIFICATION") == 3
                 answers = data["analysisClarificationAnswers"]["answers"]
@@ -280,12 +302,12 @@ def test_both_entries_confirm_every_later_free_answer_before_one_report_free_cas
                 )
                 assert connection.scalar(text(
                     "SELECT value_json FROM case_facts WHERE fact_key='EVENT_DATE'"
-                )) == UNKNOWN_DATE
+                )) == event_date
                 actual = connection.scalar(text(
                     "SELECT metadata_json FROM audit_events "
                     "WHERE action='TELEGRAM_WORKFLOW_SUCCEEDED'"
                 ))
                 assert actual["receiptVersion"] == 2
-            assert confirmed["eventDate"] == UNKNOWN_DATE
+            assert confirmed["eventDate"] == event_date
 
     asyncio.run(scenario())
